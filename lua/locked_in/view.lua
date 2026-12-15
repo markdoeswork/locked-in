@@ -1322,6 +1322,13 @@ local function setup_buffer(buf)
 			pull()
 		end,
 	})
+	-- The ticker stops whenever the view is off screen, and BufWinEnter
+	-- doesn't fire for every way back to it: entering it restarts it too.
+	vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter", "FocusGained" }, {
+		group = group,
+		buffer = buf,
+		callback = start_ticker,
+	})
 	vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = set_hl })
 	vim.api.nvim_create_autocmd("BufWipeout", {
 		group = group,
@@ -1360,6 +1367,7 @@ function M.open(opts)
 		attach(opts.session)
 	end
 	redraw()
+	start_ticker()
 	local win = vim.fn.bufwinid(buf)
 	if win == -1 then
 		if opts.mods and opts.mods ~= "" then
