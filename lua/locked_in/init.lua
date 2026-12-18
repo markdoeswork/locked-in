@@ -20,9 +20,11 @@ M.defaults = {
 	-- Grow the docked Claude pane upward as its own prompt box gets taller
 	-- (laggy; the Neovim prompt is the better input).
 	dock_auto_grow = false,
-	-- Thumbnails of images pasted into the prompt (<C-v>), in cells. Set
-	-- `image_preview = false` to show only the [Image #N] text.
-	image_preview = { cols = 32, rows = 10 },
+	-- Images in the conversation and the prompt, at most this many cells.
+	-- Shown sharp through snacks.nvim's image module when the terminal can
+	-- (kitty graphics; herdr passes them through), else drawn with half
+	-- blocks. `image_preview = false` shows only the [Image #N] text.
+	image_preview = { cols = 48, rows = 14 },
 	-- Gutter mark on every line the branch changed (vs its merge-base with the
 	-- default branch), committed or not. gitsigns covers "since the last commit".
 	gutter = {

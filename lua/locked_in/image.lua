@@ -30,8 +30,7 @@ local function dir()
 	return d
 end
 
-local function save(data, ext)
-	local path = ("%s/%s-%d.%s"):format(dir(), os.date("%Y%m%d-%H%M%S"), vim.uv.hrtime() % 1e6, ext)
+local function save_to(path, data)
 	local f = io.open(path, "wb")
 	if not f then
 		return nil
@@ -39,6 +38,10 @@ local function save(data, ext)
 	f:write(data)
 	f:close()
 	return path
+end
+
+local function save(data, ext)
+	return save_to(("%s/%s-%d.%s"):format(dir(), os.date("%Y%m%d-%H%M%S"), vim.uv.hrtime() % 1e6, ext), data)
 end
 
 function M.is_image_path(p)
@@ -97,6 +100,28 @@ function M.from_clipboard()
 		return hit, not hit and "no image on the clipboard" or nil
 	end
 	return nil, "no clipboard tool found (wl-paste, xclip or pngpaste)"
+end
+
+-- An image held in the transcript, written to a file once (named by its
+-- transcript key) so it can be shown at full resolution. Path, or nil.
+function M.save_data(key, data, mime)
+	local ext = ({ ["image/jpeg"] = "jpg", ["image/gif"] = "gif", ["image/webp"] = "webp" })[mime] or "png"
+	local path = ("%s/t-%s.%s"):format(dir(), key:gsub("[^%w%-]", "-"), ext)
+	if vim.uv.fs_stat(path) then
+		return path
+	end
+	local ok, bytes = pcall(vim.base64.decode, data or "")
+	return ok and save_to(path, bytes) or nil
+end
+
+-- Real images (kitty graphics, through snacks.nvim) instead of half blocks:
+-- needs snacks' image module and a terminal it can draw in. herdr passes
+-- kitty graphics through.
+function M.real()
+	local ok, supported = pcall(function()
+		return Snacks.image.supports_terminal()
+	end)
+	return ok and supported == true
 end
 
 -- ---------------------------------------------------------------------------

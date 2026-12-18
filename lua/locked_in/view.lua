@@ -476,8 +476,10 @@ local function render()
 		if it.kind == "user" then
 			table.insert(user_rows, #lines + 1)
 			block(split(it.text), { "> ", "LockedInUserMark" }, { "  ", "LockedInUserMark" }, { line_hl = "LockedInUser" })
-			if it.images and specs[#specs] then
-				specs[#specs].images = it.images
+			-- Its images go under it, on an empty line of their own (snacks
+			-- marks an image on a line with text with an icon).
+			if it.images and require("locked_in").config.image_preview then
+				add("", { images = it.images })
 			end
 		elseif it.kind == "text" then
 			local md = markdown(it)
@@ -533,6 +535,41 @@ end
 -- { rows?, err? }; absent until asked for, {} while being made.
 local thumbs = {}
 local thumbs_redraw = false
+-- snacks.nvim image placements for the conversation, by transcript key.
+local placements = {}
+
+local function close_placements()
+	for key, p in pairs(placements) do
+		pcall(p.close, p)
+		placements[key] = nil
+	end
+end
+
+-- The real image (snacks) under `row`; true if it's placed.
+local function place_real(row, img)
+	local p = placements[img.key]
+	if p and not p.closed then
+		if p.opts.pos[1] ~= row + 1 then
+			p.opts.pos = { row + 1, 0 }
+		end
+		p:update()
+		return true
+	end
+	local path = img.path or image.save_data(img.key, img.data, img.mime)
+	if not path then
+		return false
+	end
+	img.path, img.data = path, nil
+	local cfg = require("locked_in").config.image_preview
+	local ok, placed = pcall(Snacks.image.placement.new, st.buf, path, {
+		pos = { row + 1, 0 },
+		inline = true,
+		max_width = cfg.cols or 48,
+		max_height = cfg.rows or 14,
+	})
+	placements[img.key] = ok and placed or nil
+	return ok
+end
 
 local function conversation_thumbs(images)
 	local cfg = require("locked_in").config.image_preview
@@ -542,7 +579,7 @@ local function conversation_thumbs(images)
 		if not t and cfg and vim.o.termguicolors then
 			t = {}
 			thumbs[img.key] = t
-			image.thumbnail({ data = img.data }, cfg.cols or 32, cfg.rows or 10, function(rows, err)
+			image.thumbnail(img.path or { data = img.data }, cfg.cols or 48, cfg.rows or 14, function(rows, err)
 				t.rows, t.err = rows, err
 				img.data = nil -- the thumbnail is all that's needed now
 				-- One re-place for a burst of finished thumbnails.
@@ -574,7 +611,17 @@ local function place(row, text, spec)
 	end
 	local buf = st.buf
 	if spec.images then
-		vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { virt_lines = (thumb_lines(conversation_thumbs(spec.images))) })
+		local rest = {}
+		for _, img in ipairs(spec.images) do
+			if not (image.real() and place_real(row, img)) then
+				table.insert(rest, img)
+			end
+		end
+		if #rest > 0 then
+			local lines = thumb_lines(conversation_thumbs(rest))
+			table.remove(lines, 1) -- the empty line is the gap
+			vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { virt_lines = lines })
+		end
 	end
 	if spec.pre then
 		vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
@@ -991,6 +1038,7 @@ local function attach(s)
 		return true
 	end
 	st.session_id, st.pid, st.cwd = s.session_id, s.pid, s.cwd
+	close_placements()
 	st.reader = transcript.new(s.transcript)
 	transcript.update(st.reader)
 	watch(s.transcript)
@@ -1576,6 +1624,7 @@ local function setup_buffer(buf)
 		callback = function()
 			stop_watch()
 			stop_ticker()
+			close_placements()
 			st.buf, st.session_id, st.reader, st.keys, st.lines, st.n = nil, nil, nil, {}, {}, 0
 			pm.head, pm.tail, pm.conts, pm.head_sig, pm.tail_sig, pm.count = nil, nil, {}, nil, nil, nil
 		end,
