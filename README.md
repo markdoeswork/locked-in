@@ -31,6 +31,7 @@ Keys in the conversation:
 - `i` `a` `o` `I` `A` `O` anywhere: jump to the prompt and start typing. Other edits above the prompt are undone right away, since that part is redrawn from the transcript.
 - `<C-s>` sends the prompt from normal or insert mode. `<CR>` in the prompt also sends.
 - `<Up>` on the prompt's first line brings back the prompt you sent before, as in Claude's input. `<Down>` on its last line goes forward again, and past the newest it restores what you were writing. `<C-p>`/`<C-n>` do the same from anywhere in the prompt.
+- `<C-v>` in the prompt pastes the clipboard's image as `[Image #1]`, with a small thumbnail under the prompt. A copied image file (from a file manager) or a copied path to one works too. Claude gets it as an attachment, the same as pasting an image into Claude itself. `:LockedPasteImage` does the same from normal mode. Images in prompts you've already sent, pasted here or in Claude itself, show as thumbnails under the prompt in the conversation.
 - `<C-c>` clears the prompt. `u` brings it back.
 - `<S-Up>`/`<S-Down>` jump to your previous/next prompt in the conversation and scroll it to the top of the window. `<S-Down>` past the last one returns to the input. `[[`/`]]` do the same in normal mode.
 - Edits show their diff, like Claude does: from Edit and Write, and from shell commands that changed files. `gf` or `<CR>` on a diff line opens the file at that line.
@@ -73,6 +74,7 @@ No hooks are needed:
 - Neovim 0.10 or newer.
 - herdr, for send, toggle and focus. Reading the conversation works without it.
 - The `claude` CLI, for `claude.ask`.
+- For images: `wl-paste` (Wayland), `xclip` (X11) or `pngpaste` (macOS) to read the clipboard, and ImageMagick for thumbnails. Thumbnails need `termguicolors`. Change their size with `image_preview = { cols = 32, rows = 10 }`, or turn them off with `image_preview = false`.
 
 ## Setup (lazy.nvim)
 

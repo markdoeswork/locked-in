@@ -4,7 +4,8 @@
 -- transcript also holds multi-megabyte request blobs nobody needs here).
 --
 -- Items:
---   { kind = "user",   text }                 a prompt you typed (or a /command)
+--   { kind = "user",   text, images? }        a prompt you typed (or a /command);
+--                                             images = { { key, id?, mime, data (base64) } }
 --   { kind = "text",   text }                 Claude's reply text
 --   { kind = "tool",   id, name, input, result? = { text, is_error, meta } }
 --   { kind = "output", text, is_error? }      what a local /command printed
@@ -110,6 +111,7 @@ local function handle(r, rec)
 			return false
 		end
 		local changed, parts, images = false, {}, 0
+		local pasted = {}
 		for _, b in ipairs(content) do
 			if b.type == "tool_result" then
 				local tool = r.tools[b.tool_use_id]
@@ -125,8 +127,18 @@ local function handle(r, rec)
 				table.insert(parts, b.text)
 			elseif b.type == "image" then
 				images = images + 1
+				local src = b.source or {}
+				if src.type == "base64" and src.data then
+					table.insert(pasted, {
+						key = (rec.uuid or tostring(r.offset)) .. ":" .. images,
+						id = type(rec.imagePasteIds) == "table" and rec.imagePasteIds[images] or nil,
+						mime = src.media_type,
+						data = src.data,
+					})
+				end
 			end
 		end
+		local before = #r.items
 		if #parts > 0 then
 			local text = table.concat(parts, "\n")
 			if images > 0 and not text:find("%[Image") then
@@ -135,6 +147,10 @@ local function handle(r, rec)
 			changed = user_string(r, rec, text) or changed
 		elseif images > 0 then
 			changed = push(r, { kind = "user", text = ("[Image] "):rep(images) }) or changed
+		end
+		local last = r.items[#r.items]
+		if #pasted > 0 and #r.items > before and last.kind == "user" then
+			last.images = pasted
 		end
 		return changed
 	end

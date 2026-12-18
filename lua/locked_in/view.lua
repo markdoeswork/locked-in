@@ -29,6 +29,7 @@ local session = require("locked_in.session")
 local herdr = require("locked_in.herdr")
 local screen = require("locked_in.screen")
 local transcript = require("locked_in.transcript")
+local image = require("locked_in.image")
 
 local M = {}
 
@@ -51,8 +52,16 @@ local st = {
 	agent = nil, -- herdr agent (status, title)
 	rendering = false,
 	repair_pending = false,
+	-- Images pasted into the prompt, by the N of their [Image #N]:
+	-- { path, rows? (thumbnail), err? }. Kept for the whole session, so `u`
+	-- and the history bring a pasted image back too.
+	images = {},
+	image_next = 1,
 }
 
+local IMAGE_TOKEN = "%[Image #(%d+)%]"
+
+local send_with_images
 local hist_idx, hist_draft -- where <Up>/<C-p> is in the history, and the draft it replaced
 
 -- ---------------------------------------------------------------------------
@@ -71,6 +80,7 @@ local function mix(a, b, t)
 end
 
 local function set_hl()
+	image.reset_hl()
 	local dark = vim.o.background == "dark"
 	local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
 	local bg = normal.bg or (dark and 0x1e1e1e or 0xffffff)
@@ -228,6 +238,7 @@ end
 -- work; when the queue empties, the highlights are placed (text untouched).
 local pending, working_queue = {}, false
 local rehighlight -- defined below
+local thumb_lines -- defined below
 
 local function run_pending()
 	local t0 = vim.uv.hrtime()
@@ -465,6 +476,9 @@ local function render()
 		if it.kind == "user" then
 			table.insert(user_rows, #lines + 1)
 			block(split(it.text), { "> ", "LockedInUserMark" }, { "  ", "LockedInUserMark" }, { line_hl = "LockedInUser" })
+			if it.images and specs[#specs] then
+				specs[#specs].images = it.images
+			end
 		elseif it.kind == "text" then
 			local md = markdown(it)
 			local first = #lines + 1
@@ -511,7 +525,47 @@ local function key(text, spec)
 		spec.hl or "",
 		tostring(spec.hl_end or ""),
 		tostring(spec.hl_from or ""),
+		spec.images and #spec.images or "",
 	}, "\0")
+end
+
+-- Thumbnails of images in the conversation, by transcript key:
+-- { rows?, err? }; absent until asked for, {} while being made.
+local thumbs = {}
+local thumbs_redraw = false
+
+local function conversation_thumbs(images)
+	local cfg = require("locked_in").config.image_preview
+	local entries = {}
+	for k, img in ipairs(images) do
+		local t = thumbs[img.key]
+		if not t and cfg and vim.o.termguicolors then
+			t = {}
+			thumbs[img.key] = t
+			image.thumbnail({ data = img.data }, cfg.cols or 32, cfg.rows or 10, function(rows, err)
+				t.rows, t.err = rows, err
+				img.data = nil -- the thumbnail is all that's needed now
+				-- One re-place for a burst of finished thumbnails.
+				if not thumbs_redraw then
+					thumbs_redraw = true
+					vim.schedule(function()
+						thumbs_redraw = false
+						rehighlight()
+					end)
+				end
+			end)
+		end
+		if t and t.rows then
+			img.data = nil
+		end
+		table.insert(entries, {
+			label = "Image" .. (img.id and (" #" .. img.id) or (#images > 1 and (" " .. k) or "")),
+			rows = t and t.rows,
+			msg = t and t.err or (not t and "[image]") or (not t.rows and "…") or nil,
+			err = t and t.err,
+		})
+	end
+	return entries
 end
 
 local function place(row, text, spec)
@@ -519,6 +573,9 @@ local function place(row, text, spec)
 		return
 	end
 	local buf = st.buf
+	if spec.images then
+		vim.api.nvim_buf_set_extmark(buf, ns, row, 0, { virt_lines = (thumb_lines(conversation_thumbs(spec.images))) })
+	end
 	if spec.pre then
 		vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
 			virt_text = { { spec.pre[1], spec.pre[2] or "LockedInDim" } },
@@ -628,7 +685,7 @@ local function status_chunks()
 		local why = herdr.available() and "no Claude in this herdr workspace" or "not inside herdr: can't send"
 		status = { { "  " .. why, "LockedInError" } }
 	end
-	table.insert(status, { "   <C-s> send · <C-p>/<C-n> history", "LockedInDim" })
+	table.insert(status, { "   <C-s> send · <C-p>/<C-n> history · <C-v> image", "LockedInDim" })
 	return status
 end
 
@@ -638,6 +695,88 @@ local function mark_row(id)
 	end
 	local pos = vim.api.nvim_buf_get_extmark_by_id(st.buf, ns_prompt, id, {})
 	return pos[1]
+end
+
+-- Thumbnail blocks side by side, two spaces apart, wrapping to the
+-- window's width. `entries`: { { label, rows? (thumbnail), msg?, err? } }.
+-- Returns virt_lines (starting with a blank one) and the width used.
+function thumb_lines(entries)
+	local blocks = {}
+	for _, e in ipairs(entries) do
+		local block = { width = #e.label, rows = { { { e.label, "LockedInDim" } } } }
+		if e.rows then
+			for _, r in ipairs(e.rows) do
+				for _, c in ipairs(r.chunks) do
+					image.ensure(c[2])
+				end
+				block.width = math.max(block.width, r.width)
+				table.insert(block.rows, r.chunks)
+			end
+		elseif e.msg then
+			block.width = math.max(block.width, vim.fn.strdisplaywidth(e.msg))
+			table.insert(block.rows, { { e.msg, e.err and "LockedInError" or "LockedInDim" } })
+		end
+		table.insert(blocks, block)
+	end
+
+	local win = st.buf and vim.fn.bufwinid(st.buf) or -1
+	local max = (win ~= -1 and vim.api.nvim_win_get_width(win) or 80) - 4
+	local out = { { { "" } } }
+	local i = 1
+	while i <= #blocks do
+		local band, width = {}, 0
+		repeat
+			table.insert(band, blocks[i])
+			width = width + blocks[i].width + 2
+			i = i + 1
+		until i > #blocks or width + blocks[i].width > max
+		local height = 0
+		for _, b in ipairs(band) do
+			height = math.max(height, #b.rows)
+		end
+		for r = 1, height do
+			local line = { { "  " } }
+			for k, b in ipairs(band) do
+				local used = 0
+				for _, c in ipairs(b.rows[r] or {}) do
+					table.insert(line, c)
+					used = used + vim.fn.strdisplaywidth(c[1])
+				end
+				if k < #band then
+					table.insert(line, { string.rep(" ", b.width - used + 2) })
+				end
+			end
+			table.insert(out, line)
+		end
+	end
+	return out, max
+end
+
+-- Thumbnails of the images in the prompt: virt_lines to put above the
+-- bottom rule, and a key that changes when they do.
+local function image_tray(lines)
+	local seen, entries, sig = {}, {}, {}
+	for _, line in ipairs(lines) do
+		for n in line:gmatch(IMAGE_TOKEN) do
+			local id = tonumber(n)
+			local img = st.images[id]
+			if img and not seen[id] then
+				seen[id] = true
+				table.insert(entries, {
+					label = "Image #" .. id,
+					rows = img.rows,
+					msg = img.err or vim.fn.fnamemodify(img.path, ":t"),
+					err = img.err,
+				})
+				table.insert(sig, id .. (img.rows and "r" or img.err and "e" or "p"))
+			end
+		end
+	end
+	if #entries == 0 then
+		return {}, ""
+	end
+	local out, max = thumb_lines(entries)
+	return out, table.concat(sig, ",") .. "@" .. max
 end
 
 local function draw_prompt()
@@ -707,11 +846,17 @@ local function draw_prompt()
 
 	-- Under the last line: the bottom rule and the status.
 	local status = status_chunks()
-	local tail_sig = vim.inspect(status)
+	local tray, tray_sig = {}, ""
+	if next(st.images) then
+		tray, tray_sig = image_tray(vim.api.nvim_buf_get_lines(buf, st.n, count, false))
+	end
+	local tail_sig = vim.inspect(status) .. tray_sig
 	if tail_sig ~= pm.tail_sig or mark_row(pm.tail) ~= count - 1 then
+		table.insert(tray, { { RULE, "LockedInRule" } })
+		table.insert(tray, status)
 		pm.tail = vim.api.nvim_buf_set_extmark(buf, ns_prompt, count - 1, 0, {
 			id = pm.tail,
-			virt_lines = { { { RULE, "LockedInRule" } }, status },
+			virt_lines = tray,
 		})
 		pm.tail_sig = tail_sig
 	end
@@ -756,7 +901,9 @@ local function redraw()
 		end
 	end
 	write(first - 1, st.n, vim.list_slice(lines, first))
-	vim.api.nvim_buf_clear_namespace(buf, ns, first - 1, math.max(#lines, first))
+	-- To the end: marks on replaced lines slide down to the first line after
+	-- them (the prompt's), and only transcript marks live in `ns`.
+	vim.api.nvim_buf_clear_namespace(buf, ns, first - 1, -1)
 	for k = first, #lines do
 		place(k - 1, lines[k], specs[k])
 	end
@@ -780,7 +927,7 @@ function rehighlight()
 		return redraw()
 	end
 	st.specs = specs
-	vim.api.nvim_buf_clear_namespace(buf, ns, 0, st.n)
+	vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
 	for k = 1, st.n do
 		place(k - 1, st.lines[k], specs[k])
 	end
@@ -973,6 +1120,89 @@ local function follow_command(pane, text, before)
 	vim.defer_fn(step, 150)
 end
 
+-- Claude attaches an image only when its path is a paste of its own, so
+-- send the text between images, and each image's path, as separate pastes,
+-- then Enter. [Image #N] that isn't one of ours goes as text.
+function send_with_images(pane, text)
+	local parts, pos = {}, 1
+	while true do
+		local s, e, id = text:find(IMAGE_TOKEN, pos)
+		local img = s and st.images[tonumber(id)]
+		if not s then
+			table.insert(parts, { text = text:sub(pos) })
+			break
+		end
+		if img then
+			table.insert(parts, { text = text:sub(pos, s - 1) })
+			table.insert(parts, { path = img.path })
+		else
+			table.insert(parts, { text = text:sub(pos, e) })
+		end
+		pos = e + 1
+	end
+	-- How many [Image #N] Claude's input box shows. Claude reads a pasted
+	-- image file in the background: anything pasted, or Enter, before the
+	-- [Image #N] appears can lose the image. So wait for it after each one.
+	local function images_in_box()
+		local view = screen.parse(herdr.screen(pane) or {})
+		local n = 0
+		-- A long draft wraps, which can split the token across lines.
+		for _ in (view.draft or ""):gsub("%s+", " "):gmatch("%[Image #%d+%]") do
+			n = n + 1
+		end
+		return n
+	end
+	local have = images_in_box()
+	for _, p in ipairs(parts) do
+		if p.path or p.text ~= "" then
+			local ok, err = herdr.paste(pane, p.path or p.text)
+			if not ok then
+				return nil, err
+			end
+			if p.path then
+				have = have + 1
+				if not vim.wait(3000, function()
+					return images_in_box() >= have
+				end, 50) then
+					herdr.focus_agent(pane)
+					return nil,
+						vim.fn.fnamemodify(p.path, ":t")
+							.. " didn't attach in Claude, so nothing was submitted. What got through is in the Claude pane"
+				end
+			end
+		end
+	end
+	return herdr.enter(pane)
+end
+
+-- Put the clipboard's image into the prompt as [Image #N] at the cursor,
+-- and make its thumbnail.
+function M.paste_image()
+	if not (st.buf and vim.api.nvim_buf_is_valid(st.buf)) then
+		return
+	end
+	local path, err = image.from_clipboard()
+	if not path then
+		return util.notify(err or "no image on the clipboard", vim.log.levels.WARN)
+	end
+	local id = st.image_next
+	st.image_next = id + 1
+	local img = { path = path }
+	st.images[id] = img
+	if not in_prompt() then
+		goto_prompt(vim.fn.mode() == "i")
+	end
+	vim.api.nvim_put({ "[Image #" .. id .. "]" }, "c", vim.fn.mode() ~= "i", true)
+	local cfg = require("locked_in").config.image_preview
+	if cfg and vim.o.termguicolors then
+		image.thumbnail(path, cfg.cols or 32, cfg.rows or 10, function(rows, terr)
+			img.rows, img.err = rows, terr
+			draw_prompt()
+		end)
+	end
+	draw_prompt()
+end
+
 function M.submit()
 	if not (st.buf and vim.api.nvim_buf_is_valid(st.buf)) then
 		return
@@ -1002,7 +1232,14 @@ function M.submit()
 		)
 	end
 	forced_until = nil
-	local ok, err = herdr.prompt(pane, text)
+	local ok, err
+	if text:find(IMAGE_TOKEN) and agent.agent_status == "blocked" then
+		ok, err = nil, "blocked"
+	elseif text:find(IMAGE_TOKEN) then
+		ok, err = send_with_images(pane, text)
+	else
+		ok, err = herdr.prompt(pane, text)
+	end
 	if not ok then
 		if tostring(err):match("blocked") then
 			err = "Claude is waiting on a question -- answer it in the Claude pane first"
@@ -1205,6 +1442,9 @@ local function setup_buffer(buf)
 			return in_prompt() and k or "<Cmd>lua require('locked_in.view').focus_prompt()<CR>"
 		end, "Write in the prompt", { expr = true })
 	end
+	map("i", "<C-v>", function()
+		M.paste_image()
+	end, "Paste the clipboard's image")
 	map("n", "<C-p>", function()
 		cycle(-1)
 	end, "Previous prompt you sent")

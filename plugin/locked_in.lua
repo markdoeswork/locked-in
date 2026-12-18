@@ -13,6 +13,10 @@ cmd("LockedPrompt", function(o)
 	require("locked_in.view").open({ mods = o.mods ~= "" and o.mods or nil, insert = true })
 end, { desc = "Jump to the prompt at the bottom of the conversation" })
 
+cmd("LockedPasteImage", function()
+	require("locked_in.view").paste_image()
+end, { desc = "Put the clipboard's image in the prompt" })
+
 cmd("LockedSend", function(o)
 	require("locked_in").send(o.range > 0 and { o.line1, o.line2 } or nil)
 end, { range = true, desc = "Start a Claude prompt with file:line (and selection)" })

@@ -1,4 +1,4 @@
--- Thin wrapper over the `herdr` CLI. Every herdr command prints
+-- Thin wrapper over the `herdr` CLI. Most herdr commands print
 -- {"id":..,"result":{..}} JSON; these return the `result` part.
 
 local util = require("locked_in.util")
@@ -10,9 +10,18 @@ function M.available()
 end
 
 local function call(args)
-	local out, err = util.run_json(vim.list_extend({ "herdr" }, args))
+	local raw, err = util.run(vim.list_extend({ "herdr" }, args))
+	if not raw then
+		local e = util.decode(err or "")
+		return nil, e and e.error and e.error.message or err
+	end
+	-- Some commands (pane send-text, send-keys) print nothing when they work.
+	if vim.trim(raw) == "" then
+		return {}
+	end
+	local out = util.decode(raw)
 	if not out then
-		return nil, err
+		return nil, "could not parse JSON from herdr"
 	end
 	if out.error then
 		return nil, out.error.message or vim.inspect(out.error)
@@ -64,6 +73,16 @@ end
 -- Type text into the pane without pressing Enter.
 function M.send_text(pane_id, text)
 	return call({ "pane", "send-text", pane_id, text })
+end
+
+-- Paste text into the pane as a bracketed paste, without pressing Enter.
+-- Claude attaches an image when its path arrives as a paste of its own.
+function M.paste(pane_id, text)
+	return call({ "pane", "send-text", pane_id, "\27[200~" .. text .. "\27[201~" })
+end
+
+function M.enter(pane_id)
+	return call({ "pane", "send-keys", pane_id, "enter" })
 end
 
 function M.focus_agent(pane_id)
